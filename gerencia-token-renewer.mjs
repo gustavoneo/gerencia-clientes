@@ -1,0 +1,188 @@
+// UpLIST · Renovação automática do token do Gerencia Clientes (v1.0.1)
+// Serviço independente Gerencia Clientes: Patchright + Xvfb + proxy BR.
+// Fluxo: pergunta ao UpLIST quando o token atual vence; faltando menos de RENEW_BEFORE_HOURS,
+// faz login no painel com navegador real, captura o "Authorization: Bearer" da primeira chamada /api/
+// e envia ao UpLIST, que testa no fornecedor antes de salvar. Nunca clica na verificação da Cloudflare:
+// se ela pedir interação, para, avisa no ntfy (via UpLIST) e só tenta de novo depois de RETRY_AFTER_HOURS.
+import { chromium } from "patchright";
+import { mkdir } from "node:fs/promises";
+
+const env = (k, d) => process.env[k] ?? d;
+const PANEL = "https://painel.gerenciaclientes.com.br";
+const LOGIN_URL = `${PANEL}/login`;
+const UPLIST_URL = env("UPLIST_RENEW_URL", "https://uplist.site/api/public/gerencia-token");
+const SECRET = env("UPLIST_RENEW_SECRET");
+const USER = env("GERENCIA_USER");
+const PASS = env("GERENCIA_PASS");
+const PROFILE_DIR = env("GERENCIA_PROFILE_DIR", "/data/gerencia-profile");
+const CHECK_EVERY_MIN = Number(env("GERENCIA_CHECK_EVERY_MIN", "60"));
+const RENEW_BEFORE_HOURS = Number(env("GERENCIA_RENEW_BEFORE_HOURS", "36"));
+const RETRY_AFTER_HOURS = Number(env("GERENCIA_RETRY_AFTER_HOURS", "6"));
+const PROXY = env("GERENCIA_PROXY_URL", env("PROXY_URL")); // ex.: http://usuario:senha@host:porta
+
+const log = (...a) => console.log(new Date().toISOString(), "[gerencia-renewer]", ...a);
+let lastFailureAt = 0;
+let running = false;
+
+function jwtDates(token) {
+  try {
+    const p = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
+    return typeof p.exp === "number" && typeof p.iat === "number" ? { iat: p.iat * 1000, exp: p.exp * 1000 } : null;
+  } catch { return null; }
+}
+
+async function uplist(body) {
+  const r = await fetch(UPLIST_URL, {
+    method: "POST", redirect: "manual", signal: AbortSignal.timeout(30000),
+    headers: { Authorization: `Bearer ${SECRET}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await r.json().catch(() => ({}));
+  return { status: r.status, data };
+}
+
+function proxyOption() {
+  if (!PROXY) return undefined;
+  const u = new URL(PROXY);
+  return { server: `${u.protocol}//${u.host}`, ...(u.username ? { username: decodeURIComponent(u.username), password: decodeURIComponent(u.password) } : {}) };
+}
+
+/** Resumo seguro da tela (sem senha, token ou proxy) para entender onde o login parou. */
+async function describePage(page) {
+  try {
+    const u = new URL(page.url());
+    const info = await page.evaluate(() => ({
+      titulo: document.title.slice(0, 80),
+      senha: Boolean(document.querySelector('input[type="password"]')),
+      turnstile: Boolean(document.querySelector('[name="cf-turnstile-response"]')),
+      texto: (document.body?.innerText ?? "").replace(/\s+/g, " ").slice(0, 160),
+    }));
+    return `pagina=${u.host}${u.pathname} titulo="${info.titulo}" campoSenha=${info.senha} turnstile=${info.turnstile} texto="${info.texto}"`;
+  } catch { return "pagina=indisponivel"; }
+}
+const cloudflareWall = (page) => page.title().then((t) => /just a moment|um momento|attention required|verifica/i.test(t)).catch(() => false);
+
+/** Faz login e devolve um token emitido agora (iat recente), ou um código de falha. */
+async function captureFreshToken() {
+  await mkdir(PROFILE_DIR, { recursive: true });
+  const startedAt = Date.now();
+  const ctx = await chromium.launchPersistentContext(PROFILE_DIR, {
+    channel: "chrome", headless: false, viewport: null, locale: "pt-BR", timezoneId: "America/Sao_Paulo",
+    ...(proxyOption() ? { proxy: proxyOption() } : {}),
+  });
+  let fresh = null;
+  const onRequest = (req) => {
+    if (fresh || !req.url().startsWith(`${PANEL}/api/`)) return;
+    const auth = req.headers()["authorization"] ?? "";
+    const m = /^Bearer\s+([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/.exec(auth);
+    const d = m && jwtDates(m[1]);
+    if (d && d.iat >= startedAt - 60_000) fresh = m[1]; // só aceita token emitido neste login
+  };
+  ctx.on("request", onRequest);
+  let step = "abrir_login";
+  let page = null;
+  let safeToDescribe = true; // depois de entrar, a tela pode ter dados do painel: não registra texto
+  try {
+    page = ctx.pages()[0] ?? await ctx.newPage();
+    // A página inicial do endereço é só a vitrine; o formulário fica em /login.
+    await page.goto(LOGIN_URL, { waitUntil: "domcontentloaded", timeout: 60000 });
+    // Sai de qualquer sessão antiga para forçar um token novo (mantém os cookies da Cloudflare do perfil).
+    step = "limpar_sessao";
+    await page.evaluate(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} });
+    await page.goto(LOGIN_URL, { waitUntil: "domcontentloaded", timeout: 60000 });
+
+    // Tela de espera da Cloudflare antes do painel: só aguarda, nunca clica.
+    step = "aguardar_cloudflare";
+    const wallDeadline = Date.now() + 60000;
+    while (await cloudflareWall(page) && Date.now() < wallDeadline) await page.waitForTimeout(1000);
+    if (await cloudflareWall(page)) { log("parou em", step, await describePage(page)); return { error: "turnstile" }; }
+
+    step = "campo_senha";
+    const pass = page.locator('#senha, input[type="password"]').first();
+    await pass.waitFor({ state: "visible", timeout: 45000 });
+    step = "preencher";
+    const user = page.locator('input[autocomplete="username"], input[type="email"], input[name*="user" i], input[name*="email" i], input[type="text"]').first();
+    await user.fill(USER);
+    await pass.fill(PASS);
+
+    // Verificação passiva: o botão Entrar só destrava quando a Cloudflare libera. Nunca clica na caixinha.
+    step = "aguardar_turnstile";
+    const submit = page.locator('button[type="submit"]').first();
+    const passed = await page.waitForFunction(() => {
+      const el = document.querySelector('[name="cf-turnstile-response"]');
+      const btn = document.querySelector('button[type="submit"]');
+      const tokenOk = el instanceof HTMLInputElement && el.value.length > 20;
+      return (!el || tokenOk) && btn instanceof HTMLButtonElement && !btn.disabled;
+    }, null, { timeout: 90000 }).then(() => true).catch(() => false);
+    if (!passed) { log("parou em", step, await describePage(page)); return { error: "turnstile" }; }
+
+    step = "entrar";
+    safeToDescribe = false;
+    await submit.click({ timeout: 10000 });
+
+    step = "aguardar_token";
+    const deadline = Date.now() + 45000;
+    while (!fresh && Date.now() < deadline) await page.waitForTimeout(500);
+    if (fresh) return { token: fresh };
+    const stillOnLogin = await pass.isVisible().catch(() => false);
+    log("parou em", step, stillOnLogin ? "ainda na tela de login (usuário/senha recusados?)" : `pagina=${new URL(page.url()).pathname}`);
+    return { error: stillOnLogin ? "login" : "sem_token" };
+  } catch (e) {
+    const firstLine = String(e?.message ?? "").split("\n")[0].replace(/\/\/[^@\s/]*@/g, "//***@").slice(0, 160);
+    log("falha no navegador:", e?.name ?? "erro", "etapa=" + step, firstLine);
+    if (page && safeToDescribe) log("tela:", await describePage(page));
+    return { error: "sem_token" };
+  } finally {
+    ctx.off("request", onRequest);
+    await ctx.close().catch(() => {});
+  }
+}
+
+async function cycle(force = false) {
+  if (running) return;
+  running = true;
+  try {
+    if (!force && lastFailureAt && Date.now() - lastFailureAt < RETRY_AFTER_HOURS * 3600_000) return;
+    const status = await uplist({ action: "status" });
+    if (status.status !== 200) { lastFailureAt = Date.now(); log("UpLIST respondeu", status.status, "ao consultar o status"); return; }
+    const exp = status.data.expiresAt ? Date.parse(status.data.expiresAt) : 0;
+    const hoursLeft = (exp - Date.now()) / 3600_000;
+    if (!force && exp && hoursLeft > RENEW_BEFORE_HOURS) { log(`token ok, vence em ${hoursLeft.toFixed(1)}h`); return; }
+
+    log("renovando token...");
+    const got = await captureFreshToken();
+    if (!got.token) {
+      lastFailureAt = Date.now();
+      log("renovação falhou:", got.error);
+      await uplist({ action: "failure", reason: got.error }).catch(() => {});
+      return;
+    }
+    const sent = await uplist({ action: "token", token: got.token });
+    if (sent.status === 200 && sent.data.ok) { lastFailureAt = 0; log("token renovado, vence em", sent.data.expiresAt); }
+    else { lastFailureAt = Date.now(); log("UpLIST recusou o token:", sent.status, sent.data.error ?? ""); }
+  } catch (e) {
+    lastFailureAt = Date.now();
+    log("erro no ciclo:", e?.name ?? "erro");
+  } finally { running = false; }
+}
+
+function configOk() {
+  if (!SECRET || SECRET.length < 32 || !USER || !PASS) { log("desligado: defina UPLIST_RENEW_SECRET (32+ caracteres), GERENCIA_USER e GERENCIA_PASS"); return false; }
+  for (const n of [CHECK_EVERY_MIN, RENEW_BEFORE_HOURS, RETRY_AFTER_HOURS]) if (!Number.isFinite(n) || n < 1) { log("intervalo inválido"); return false; }
+  const u = new URL(UPLIST_URL);
+  if (u.protocol !== "https:" || u.username || u.password || u.pathname !== "/api/public/gerencia-token") { log("endereço de renovação inválido"); return false; }
+  return true;
+}
+export function startGerenciaRenewer() {
+  if (!configOk()) { process.exitCode = 1; return; }
+  log(`ligado: confere a cada ${CHECK_EVERY_MIN} min, renova faltando ${RENEW_BEFORE_HOURS}h`);
+  setTimeout(() => cycle(), 15000);
+  setInterval(() => cycle(), CHECK_EVERY_MIN * 60_000);
+}
+export const renewGerenciaNow = () => configOk() ? cycle(true) : Promise.reject(new Error("Configuração incompleta"));
+
+// Execução direta: `node gerencia-token-renewer.mjs` (container próprio) ou `--once` para testar.
+if (import.meta.url === `file://${process.argv[1]}`) {
+  if (process.argv.includes("--once")) renewGerenciaNow().then(() => process.exit(lastFailureAt ? 1 : 0)).catch(() => process.exit(1));
+  else startGerenciaRenewer();
+}
