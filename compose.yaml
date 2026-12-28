@@ -1,0 +1,20 @@
+services:
+  gerencia-clientes:
+    build: .
+    restart: unless-stopped
+    init: true
+    shm_size: 256mb
+    mem_limit: 1g
+    environment:
+      UPLIST_RENEW_URL: https://uplist.site/api/public/gerencia-token
+      UPLIST_RENEW_SECRET: ${UPLIST_RENEW_SECRET:?Defina a chave compartilhada}
+      GERENCIA_USER: ${GERENCIA_USER:?Defina o login do fornecedor}
+      GERENCIA_PASS: ${GERENCIA_PASS:?Defina a senha do fornecedor}
+      GERENCIA_PROXY_URL: ${GERENCIA_PROXY_URL:-}
+      GERENCIA_CHECK_EVERY_MIN: 60
+      GERENCIA_RENEW_BEFORE_HOURS: 36
+      GERENCIA_RETRY_AFTER_HOURS: 6
+    volumes:
+      - gerencia-profile:/data/gerencia-profile
+volumes:
+  gerencia-profile:

@@ -1,0 +1,8 @@
+{
+  "name": "gerencia-clientes-renovacao",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "start": "node gerencia-token-renewer.mjs", "test:login": "node gerencia-token-renewer.mjs --once" },
+  "dependencies": { "patchright": "1.50.0" }
+}
